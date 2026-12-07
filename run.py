@@ -1,566 +1,551 @@
-#-- coding:UTF-8 --
+# -- coding: utf-8 --
 
 from __future__ import print_function
-import glob
-from itertools import chain
+
+import argparse
+import csv
+import itertools
+import json
+import math
 import os
 import random
-from sched import scheduler
-import utils
-from torch.utils.data import TensorDataset
-import numpy as np
-import pandas as pd
-import torch
-import json
-import time
-#import pytorch_warmup as warmup
 from pathlib import Path
-import scipy.io as sio
+
+import numpy as np
+import torch
 import torch.nn as nn
 import torch.nn.functional as F
-import torch.optim as optim
+from torch.utils.data import DataLoader, TensorDataset
+
 from linformer import Linformer
-from PIL import Image
-from sklearn.model_selection import train_test_split
-from torch.optim.lr_scheduler import StepLR,CosineAnnealingLR
-from torch.utils.data import DataLoader, Dataset
-from torchvision import datasets, transforms
-import h5py
-from sklearn.metrics import cohen_kappa_score
-import torch
-from einops import rearrange, repeat
-from einops.layers.torch import Rearrange
-import joblib
-import pickle
-from sklearn.metrics import accuracy_score, cohen_kappa_score
-from scipy.io import savemat
-import os,gc
-import scipy
 
-os.environ["CUDA_VISIBLE_DEVICES"] = "0"
 
-batch_size = 256
-lr = 1e-4
-gamma = 0.9
-seed = 42
-epochs = 200
-history=[]
-best_acc=0
+NUM_CLASSES = 21
+IMG_SPATIAL = 21
+INTERVALS = ("T1T2", "T2T3", "T3T4")
+PER_SAMPLE_COLUMNS = [
+    "sample_id",
+    "label_id",
+    "label_name",
+    "pred_id",
+    "pred_name",
+    "correct",
+    "confidence_full",
+    "target_prob_full",
+    "gap_T1T2",
+    "gap_T2T3",
+    "gap_T3T4",
+    "shap_T1T2",
+    "shap_T2T3",
+    "shap_T3T4",
+    "abs_shap_T1T2",
+    "abs_shap_T2T3",
+    "abs_shap_T3T4",
+    "cgtw_alpha_T1T2",
+    "cgtw_alpha_T2T3",
+    "cgtw_alpha_T3T4",
+    "tim_energy_T1T2",
+    "tim_energy_T2T3",
+    "tim_energy_T3T4",
+]
 
-# // 模型部分
 
-# 多分类损失函数
-class MultiBranchLoss(nn.Module):
-    def __init__(self, initial_weight_polar=1.0, initial_weight_temporal=1.0, initial_weight_interaction=1.0, initial_weight_vit=1.0, temporal_consistency_weight=0.1):
-        super(MultiBranchLoss, self).__init__()
+def seed_everything(seed=42):
+    random.seed(seed)
+    os.environ["PYTHONHASHSEED"] = str(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
 
-        self.weight_polar = nn.Parameter(torch.tensor(initial_weight_polar))
-        self.weight_temporal = nn.Parameter(torch.tensor(initial_weight_temporal))
-        self.weight_interaction = nn.Parameter(torch.tensor(initial_weight_interaction))
-        self.weight_vit = nn.Parameter(torch.tensor(initial_weight_vit))
-        self.temporal_consistency_weight = temporal_consistency_weight
-        self.cross_entropy_loss = nn.CrossEntropyLoss()
 
-    def forward(self, vit_outputs, labels, polar_outputs, temporal_outputs, interaction_outputs):
-        # 计算各分支损失
-        labels = torch.argmax(labels, dim=1).long()
-        polar_loss = self.cross_entropy_loss(polar_outputs, labels)
-        temporal_loss = self.cross_entropy_loss(temporal_outputs, labels)
-        interaction_loss = self.cross_entropy_loss(interaction_outputs, labels)
-        vit_loss = self.cross_entropy_loss(vit_outputs, labels)
-
-         # 计算时序一致性损失
-        temporal_consistency_loss = F.mse_loss(temporal_outputs, interaction_outputs)
-
-        # 使用权重组合损失
-        total_loss = (
-            self.weight_polar * polar_loss +
-            self.weight_temporal * temporal_loss +
-            self.weight_interaction * interaction_loss +
-            self.weight_vit * vit_loss +
-            self.temporal_consistency_weight * temporal_consistency_loss
-        )
-
-        return total_loss
-    
 class ResidualBlock3D(nn.Module):
     def __init__(self, inchannel, outchannel, stride=1):
-        super(ResidualBlock3D, self).__init__()
-
+        super().__init__()
         self.left = nn.Sequential(
             nn.Conv3d(inchannel, outchannel, kernel_size=3, stride=stride, padding=1, bias=False),
             nn.BatchNorm3d(outchannel),
             nn.ReLU(inplace=True),
             nn.Conv3d(outchannel, outchannel, kernel_size=3, stride=1, padding=1, bias=False),
-            nn.BatchNorm3d(outchannel)
+            nn.BatchNorm3d(outchannel),
         )
         self.shortcut = nn.Sequential()
         if stride != 1 or inchannel != outchannel:
             self.shortcut = nn.Sequential(
                 nn.Conv3d(inchannel, outchannel, kernel_size=1, stride=stride, bias=False),
-                nn.BatchNorm3d(outchannel)
+                nn.BatchNorm3d(outchannel),
             )
- 
-    def forward(self, x):
-        out = self.left(x)
-        out = F.relu(out)
-        return out
-    
-# 时序交互模块
-class TwoTimePeriodInteractionModule(nn.Module):
-    def __init__(self):
-        super(TwoTimePeriodInteractionModule, self).__init__()
 
+    def forward(self, x):
+        return F.relu(self.left(x))
+
+
+class TwoTimePeriodInteractionModule(nn.Module):
     def forward(self, time_period1, time_period2):
         interaction_features = []
-
-        # 遍历第一个时间段的每个特征图
         for i in range(time_period1.size(1)):
-            # 对第一个时间段的每个特征图与第二个时间段的所有特征图进行相乘
-            multiplied_feature = time_period1[:, i:i+1, :, :] * time_period2
+            interaction_features.append(time_period1[:, i : i + 1, :, :] * time_period2)
+        return torch.cat(interaction_features, dim=1)
 
-            # 将结果加入列表
-            interaction_features.append(multiplied_feature)
 
-        # 将所有特征图级联在一起
-        combined_feature = torch.cat(interaction_features, dim=1)
+class PatchRearrange(nn.Module):
+    def __init__(self, patch_size):
+        super().__init__()
+        self.patch_size = patch_size
 
-        return combined_feature
+    def forward(self, x):
+        b, c, h, w = x.shape
+        p = self.patch_size
+        x = x.view(b, c, h // p, p, w // p, p)
+        x = x.permute(0, 2, 4, 3, 5, 1).contiguous()
+        return x.view(b, (h // p) * (w // p), p * p * c)
+
 
 class ResidualBlockTI(nn.Module):
     def __init__(self, inchannel, outchannel, stride=1):
-        super(ResidualBlockTI, self).__init__()
-
+        super().__init__()
         self.left = nn.Sequential(
             nn.Conv2d(inchannel, outchannel, kernel_size=3, stride=stride, padding=1, bias=False),
             nn.BatchNorm2d(outchannel),
             nn.ReLU(inplace=True),
             nn.Conv2d(outchannel, outchannel, kernel_size=3, stride=1, padding=1, bias=False),
-            nn.BatchNorm2d(outchannel)
+            nn.BatchNorm2d(outchannel),
         )
         self.shortcut = nn.Sequential()
         if stride != 1 or inchannel != outchannel:
             self.shortcut = nn.Sequential(
                 nn.Conv2d(inchannel, outchannel, kernel_size=1, stride=stride, bias=False),
-                nn.BatchNorm2d(outchannel)
+                nn.BatchNorm2d(outchannel),
             )
- 
+
     def forward(self, x):
-        out = self.left(x)
-        out += self.shortcut(x)
-        out = F.relu(out)
-        return out
+        return F.relu(self.left(x) + self.shortcut(x))
+
 
 class DDprTDViT(nn.Module):
-    def __init__(self, *, image_size, patch_size, num_classes, dim, transformer, pool = 'cls', channels = 3,combine_channels):
+    def __init__(self, *, image_size, patch_size, num_classes, dim, transformer, pool="cls", combine_channels=384):
         super().__init__()
-        assert image_size % patch_size == 0, 'image dimensions must be divisible by the patch size'
-        assert pool in {'cls', 'mean'}, 'pool type must be either cls (cls token) or mean (mean pooling)'
-        # self.inchannel2d=32
-        self.inchannel3dT=32
-        self.inchannel3dP=32
-        self.inchannelTI=108
-       
-        self.drop=nn.Dropout(0.1)
-       
-        self.convt1 = nn.Conv3d(6,32,(3,3,3),stride=(1,1,1),padding=(1,1,1))
+        assert image_size % patch_size == 0
+        assert pool in {"cls", "mean"}
+        self.inchannel3dT = 32
+        self.inchannel3dP = 32
+        self.inchannelTI = 108
+        self.drop = nn.Dropout(0.1)
+
+        self.convt1 = nn.Conv3d(6, 32, (3, 3, 3), stride=(1, 1, 1), padding=(1, 1, 1))
         self.bn1 = nn.BatchNorm3d(32)
         self.relu = nn.ReLU(inplace=True)
-        self.conv2 = self.make_layer3dT(ResidualBlock3D, 64,  2, stride=1)
+        self.conv2 = self.make_layer3dT(ResidualBlock3D, 64, 2, stride=1)
         self.bn2 = nn.BatchNorm3d(64)
-        self.conv3 = self.make_layer3dT(ResidualBlock3D, 128,  2, stride=1)
+        self.conv3 = self.make_layer3dT(ResidualBlock3D, 128, 2, stride=1)
         self.bn3 = nn.BatchNorm3d(128)
-        self.conv4 = nn.Conv3d(128,256,(3,3,3),stride=(1,1,1),padding=(1,0,0))
+        self.conv4 = nn.Conv3d(128, 256, (3, 3, 3), stride=(1, 1, 1), padding=(1, 0, 0))
         self.bn4 = nn.BatchNorm3d(256)
-        self.pool1 =  nn.MaxPool3d(kernel_size=(2, 2, 2), stride=(1, 2, 2), padding=(0, 0, 0))
-        self.poolT =  nn.AvgPool3d(kernel_size=(5, 1, 1), stride=(1, 1, 1), padding=(0, 0, 0))
-        self.fc1=nn.Linear(256, 2048)
-        self.fc2=nn.Linear(128,11)
+        self.pool1 = nn.MaxPool3d(kernel_size=(2, 2, 2), stride=(1, 2, 2), padding=(0, 0, 0))
+        self.poolT = nn.AvgPool3d(kernel_size=(5, 1, 1), stride=(1, 1, 1), padding=(0, 0, 0))
+        self.fc1 = nn.Linear(256, 2048)
+        self.fc2 = nn.Linear(128, num_classes)
 
-        self.convp1 = nn.Conv3d(5,32,(3,3,3),stride=(1,1,1),padding=(1,1,1))
+        self.convp1 = nn.Conv3d(5, 32, (3, 3, 3), stride=(1, 1, 1), padding=(1, 1, 1))
         self.bn1P = nn.BatchNorm3d(32)
         self.reluP = nn.ReLU(inplace=True)
-        self.conv2P = self.make_layer3dP(ResidualBlock3D, 64,  2, stride=1)
+        self.conv2P = self.make_layer3dP(ResidualBlock3D, 64, 2, stride=1)
         self.bn2P = nn.BatchNorm3d(64)
-        self.conv3P = self.make_layer3dP(ResidualBlock3D, 128,  2, stride=1)
+        self.conv3P = self.make_layer3dP(ResidualBlock3D, 128, 2, stride=1)
         self.bn3P = nn.BatchNorm3d(128)
-        self.conv4P = nn.Conv3d(128,256,(3,3,3),stride=(1,1,1),padding=(1,0,0))
+        self.conv4P = nn.Conv3d(128, 256, (3, 3, 3), stride=(1, 1, 1), padding=(1, 0, 0))
         self.bn4P = nn.BatchNorm3d(256)
-        self.pool1P =  nn.MaxPool3d(kernel_size=(2, 2, 2), stride=(1, 2, 2), padding=(0, 0, 0))
-        self.poolP =  nn.AvgPool3d(kernel_size=(6, 1, 1), stride=(1, 1, 1), padding=(0, 0, 0))
-        self.fc1P=nn.Linear(256, 2048)
-        self.fc2P=nn.Linear(128,11)
+        self.pool1P = nn.MaxPool3d(kernel_size=(2, 2, 2), stride=(1, 2, 2), padding=(0, 0, 0))
+        self.poolP = nn.AvgPool3d(kernel_size=(6, 1, 1), stride=(1, 1, 1), padding=(0, 0, 0))
+        self.fc1P = nn.Linear(256, 2048)
+        self.fc2P = nn.Linear(128, num_classes)
 
-        self.TIFC=TwoTimePeriodInteractionModule()
-        self.convTI1 = self.make_layerTI(ResidualBlockTI, 256,  2, stride=1)
+        self.TIFC = TwoTimePeriodInteractionModule()
+        self.convTI1 = self.make_layerTI(ResidualBlockTI, 256, 2, stride=1)
         self.bnTI1 = nn.BatchNorm2d(256)
-        self.convTI2 = self.make_layerTI(ResidualBlockTI, 128,  2, stride=1)
+        self.convTI2 = self.make_layerTI(ResidualBlockTI, 128, 2, stride=1)
         self.bnTI2 = nn.BatchNorm2d(128)
 
         num_patches = (image_size // patch_size) ** 2
-        patch_dim = combine_channels * patch_size ** 2
-        # print(patch_dim)
-
+        patch_dim = combine_channels * patch_size**2
         self.to_patch_embedding = nn.Sequential(
-            Rearrange('b c (h p1) (w p2) -> b (h w) (p1 p2 c)', p1 = patch_size, p2 = patch_size),
+            PatchRearrange(patch_size),
             nn.Linear(patch_dim, dim),
         )
-
         self.pos_embedding = nn.Parameter(torch.randn(1, num_patches + 1, dim))
         self.cls_token = nn.Parameter(torch.randn(1, 1, dim))
         self.transformer = transformer
-
         self.pool = pool
         self.to_latent = nn.Identity()
+        self.mlp_head = nn.Sequential(nn.LayerNorm(dim), nn.Linear(dim, num_classes))
 
-        self.mlp_head = nn.Sequential(
-            nn.LayerNorm(dim),
-            nn.Linear(dim, num_classes)
-        )
-    
     def make_layer3dT(self, block, channels, num_blocks, stride):
-        strides = [stride] + [1] * (num_blocks - 1)   #strides=[1,1]
         layers = []
-        for stride in strides:
-            layers.append(block(self.inchannel3dT, channels, stride))
+        for s in [stride] + [1] * (num_blocks - 1):
+            layers.append(block(self.inchannel3dT, channels, s))
             self.inchannel3dT = channels
         return nn.Sequential(*layers)
-    
+
     def make_layer3dP(self, block, channels, num_blocks, stride):
-        strides = [stride] + [1] * (num_blocks - 1)   #strides=[1,1]
         layers = []
-        for stride in strides:
-            layers.append(block(self.inchannel3dP, channels, stride))
+        for s in [stride] + [1] * (num_blocks - 1):
+            layers.append(block(self.inchannel3dP, channels, s))
             self.inchannel3dP = channels
         return nn.Sequential(*layers)
-    
+
     def make_layerTI(self, block, channels, num_blocks, stride):
-        strides = [stride] + [1] * (num_blocks - 1)   #strides=[1,1]
         layers = []
-        for stride in strides:
-            layers.append(block(self.inchannelTI, channels, stride))
+        for s in [stride] + [1] * (num_blocks - 1):
+            layers.append(block(self.inchannelTI, channels, s))
             self.inchannelTI = channels
         return nn.Sequential(*layers)
-    
-    def forward(self, img2,imgt,imgp):
 
-        p3d = imgp
-        t3d = imgt
+    def forward(self, img2, imgt, imgp, occluded_intervals=None, return_diagnostics=False):
+        occluded_intervals = set(occluded_intervals or [])
 
-        out = self.convt1(t3d)
-        # print("out.shape----------",out.shape)
-        out = self.bn1(out)
-        out = self.relu(out)      
-        out = self.conv2(out)
-        # print("out.shape----------",out.shape)
-        out = self.bn2(out)
-        out = self.relu(out)
-        out = self.conv3(out)
-        # print("out.shape----------",out.shape)
-        out = self.bn3(out)
-        # print("out.shape----------",out.shape)
-        out = self.relu(out)
-        # print("out.shape----------",out.shape)
-        out = self.poolT(out)
-        # print("out.shape----------",out.shape)
-        out= np.squeeze(out)
-        # print("out.shape----------",out.shape)
+        out = self.convt1(imgt)
+        out = self.relu(self.bn1(out))
+        out = self.relu(self.bn2(self.conv2(out)))
+        out = self.relu(self.bn3(self.conv3(out)))
+        out = self.poolT(out).squeeze(2)
 
-        out1 = self.convp1(p3d)
-        out1 = self.bn1P(out1)
-        out1 = self.reluP(out1)   
-        out1 = self.conv2P(out1)
-        out1 = self.bn2P(out1)
-        out1 = self.reluP(out1)
-        out1 = self.conv3P(out1)
-        out1 = self.bn3P(out1)
-        out1 = self.reluP(out1)
-        out1 = self.poolP(out1)
-        out1= np.squeeze(out1)
-        # print("out1.shape----------",out1.shape)
-       
-        time_period1 = img2[:,0:6,:,:]
-        time_period2 = img2[:,6:12,:,:]
-        time_period3 = img2[:,12:18,:,:]
-        time_period4 = img2[:,18:24,:,:]
+        out1 = self.convp1(imgp)
+        out1 = self.reluP(self.bn1P(out1))
+        out1 = self.reluP(self.bn2P(self.conv2P(out1)))
+        out1 = self.reluP(self.bn3P(self.conv3P(out1)))
+        out1 = self.poolP(out1).squeeze(2)
 
-        y12 = self.TIFC(time_period1,time_period2)
-        y23 = self.TIFC(time_period2,time_period3)
-        y34 = self.TIFC(time_period3,time_period4)
-        y2 = torch.cat([y12,y23,y34],dim=1)
-        y2 = self.convTI1(y2)
-        y2 = self.bnTI1(y2)
-        y2 = self.relu(y2)
-        y2 = self.convTI2(y2)
-        y2 = self.bnTI2(y2)
-        y2 = self.relu(y2)
+        time_periods = [img2[:, i * 6 : (i + 1) * 6, :, :] for i in range(5)]
+        raw_interactions = {
+            "T1T2": self.TIFC(time_periods[0], time_periods[1]),
+            "T2T3": self.TIFC(time_periods[1], time_periods[2]),
+            "T3T4": self.TIFC(time_periods[2], time_periods[3]),
+        }
+        interactions = []
+        for name in INTERVALS:
+            value = raw_interactions[name]
+            if name in occluded_intervals:
+                value = torch.zeros_like(value)
+            interactions.append(value)
+        y2_input = torch.cat(interactions, dim=1)
+        y2 = self.relu(self.bnTI1(self.convTI1(y2_input)))
+        y2 = self.relu(self.bnTI2(self.convTI2(y2)))
         y2 = self.drop(y2)
-        # print("y2.shape----------",y2.shape)
 
-        # print(out.shape)  # 打印 out 的形状
-        # print(out1.shape) # 打印 out1 的形状
-        # print(y2.shape)   # 打印 y2 的形状
-
-        x= torch.cat([out,out1,y2],dim=1)
-        # print(x.shape)  # 打印 x 的形状
+        x = torch.cat([out, out1, y2], dim=1)
         x = self.to_patch_embedding(x)
         b, n, _ = x.shape
-        cls_tokens = repeat(self.cls_token, '() n d -> b n d', b = b)
+        cls_tokens = self.cls_token.expand(b, -1, -1)
         x = torch.cat((cls_tokens, x), dim=1)
-        x += self.pos_embedding[:, :(n + 1)]
+        x = x + self.pos_embedding[:, : n + 1]
         x = self.transformer(x)
-        x = x.mean(dim = 1) if self.pool == 'mean' else x[:, 0]
-        # print("x.shape----------",x.shape)
-        x = self.to_latent(x)
-        # print("x.shape----------",x.shape)
+        x = x.mean(dim=1) if self.pool == "mean" else x[:, 0]
+        logits = self.mlp_head(self.to_latent(x))
 
-        # 在这里添加计算out, out1, y2的损失
-        out_pooled = torch.mean(out, dim=(2, 3))  # 形状从[8,128,21,21]变为 [8, 128]
-        out1_pooled = torch.mean(out1, dim=(2, 3))
-        y2_pooled = torch.mean(y2, dim=(2, 3))
-        vitloss = self.mlp_head(x)
-        out = self.mlp_head(out_pooled)
-        out1 = self.mlp_head(out1_pooled)
-        y2 = self.mlp_head(y2_pooled)
-       
-        return vitloss, out, out1, y2
+        if not return_diagnostics:
+            return logits
 
-
-def trans_to_dat(matA):
-    trainx=np.array(matA)
-    trainx=np.nan_to_num(trainx)
-    trainx=np.squeeze(trainx)
-    trainx=torch.tensor(trainx).float()
-    return trainx
-
-def seed_everything(seed):
-    random.seed(seed)
-    os.environ['PYTHONHASHSEED'] = str(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-    torch.cuda.manual_seed(seed)
-    torch.cuda.manual_seed_all(seed)
-    torch.backends.cudnn.deterministic = True
-seed_everything(seed)
-
-efficient_transformer = Linformer(
-    dim=128,
-    seq_len=121+1,  # 21x21 patches + 1 cls-token
-    depth=6,
-    heads=8,
-    k=64
-)
-device = 'cuda'
-model = DDprTDViT(
-    dim=128,
-    image_size=11,
-    patch_size=1,
-    num_classes=16,
-    transformer=efficient_transformer,
-    channels=30,
-    combine_channels=384,
-    ).to(device)
+        interaction_energy = torch.stack(
+            [raw_interactions[name].abs().mean(dim=(1, 2, 3)) for name in INTERVALS],
+            dim=1,
+        )
+        denom = interaction_energy.sum(dim=1, keepdim=True).clamp_min(1e-12)
+        cgtw_alpha = interaction_energy / denom
+        tim_energy = _time_interval_energy_from_img2(img2)
+        diagnostics = {
+            "cgtw_alpha": cgtw_alpha,
+            "tim_energy": tim_energy,
+        }
+        return logits, diagnostics
 
 
-# 初始化损失函数
-loss_fn = MultiBranchLoss()
+def _time_interval_energy_from_img2(img2):
+    time_periods = [img2[:, i * 6 : (i + 1) * 6, :, :] for i in range(5)]
+    energies = []
+    for a, b in [(0, 1), (1, 2), (2, 3)]:
+        energies.append((time_periods[b] - time_periods[a]).abs().mean(dim=(1, 2, 3)))
+    return torch.stack(energies, dim=1)
 
 
-# 确保保存结果的目录存在
-savepath = './result'
-if not os.path.exists(savepath):
-    os.makedirs(savepath)
-
-txtfile=os.path.join(savepath,'log.txt')
-
-# 步骤1：加载.mat文件
-# 步骤1：加载.mat文件
-DataPath1 = './TrainData/TrainData.mat'
-DataPath2 = './ValidationData/TrainData.mat'
-traindata = h5py.File(DataPath1)
-valdata = h5py.File(DataPath2)
-
-
-train_data = np.array(traindata['TrainData'])
-train_labels = np.array(traindata['TrainLabelPro'])
-test_data = np.array(valdata['TrainData'])
-test_labels = np.array(valdata['TrainLabelPro'])
+def build_model(device):
+    transformer = Linformer(
+        dim=128,
+        seq_len=(IMG_SPATIAL // 1) ** 2 + 1,
+        depth=6,
+        heads=8,
+        k=64,
+    )
+    model = DDprTDViT(
+        dim=128,
+        image_size=IMG_SPATIAL,
+        patch_size=1,
+        num_classes=NUM_CLASSES,
+        transformer=transformer,
+        combine_channels=384,
+    )
+    return model.to(device)
 
 
-x_train = np.transpose(train_data,(4,0,3,1,2)) # 训练样本数据，形状为[15652, 6, 5 11, 11,]
-x_train1 = np.transpose(train_data,(4,3,0,1,2)) # 训练样本数据，形状为[15652, 6, 5 11, 11,]
-x_test = np.transpose(test_data,(4,0,3,1,2)) # 训练标签数据，形状为[15652, 11]
-x_test1 = np.transpose(test_data,(4,3,0,1,2)) # 训练标签数据，形状为[15652, 11]
-y_train = np.transpose(train_labels ,(1,0))
-y_test = np.transpose(test_labels,(1,0))
+def load_checkpoint(path, model, device):
+    try:
+        checkpoint = torch.load(path, map_location=device, weights_only=False)
+    except TypeError:
+        checkpoint = torch.load(path, map_location=device)
+    state_dict = checkpoint.get("model_state_dict", checkpoint)
+    missing, unexpected = model.load_state_dict(state_dict, strict=False)
+    if missing or unexpected:
+        print("Checkpoint loaded with missing=%d unexpected=%d" % (len(missing), len(unexpected)))
 
 
-trainx2D = x_train.reshape((x_train.shape[0], 30, 11, 11))
-trainx3D=x_train
-trainx3D1 = x_train1
+def load_radarsat_validation_dataset(data_path):
+    try:
+        import h5py
+    except ImportError as exc:
+        raise ImportError("h5py is required only for --run-interval-shap with real .mat data.") from exc
 
-trainx2D=trans_to_dat(trainx2D)
-trainx3D=trans_to_dat(trainx3D)
-trainx3D1=trans_to_dat(trainx3D1)
-trainy=trans_to_dat(y_train)
-# print(trainx2D.shape)
-# print(trainx3D.shape)
-# print(trainx3D1.shape)
+    with h5py.File(data_path, "r") as data:
+        test_data = np.array(data["TrainData"])
+        test_labels = np.array(data["TrainLabelPro"])
 
-dataset_train=TensorDataset(trainx2D,trainx3D,trainx3D1,trainy)
+    x_test = np.transpose(test_data, (4, 0, 3, 1, 2))
+    x_test1 = np.transpose(test_data, (4, 3, 0, 1, 2))
+    y_test = np.transpose(test_labels, (1, 0))
 
-testx2D=x_test.reshape((x_test.shape[0], 30, 11, 11))
-testx3D=x_test
-testx3D1=x_test1
+    testx2d = np.nan_to_num(x_test.reshape((x_test.shape[0], 30, IMG_SPATIAL, IMG_SPATIAL)))
+    testx3d = np.nan_to_num(x_test)
+    testx3d1 = np.nan_to_num(x_test1)
+    testy = np.squeeze(y_test)
 
-testx2D=np.nan_to_num(testx2D)
-testx3D=np.nan_to_num(testx3D)
-testx3D1=np.nan_to_num(testx3D1)
+    labels = torch.tensor(testy)
+    if labels.ndim > 1:
+        labels = torch.argmax(labels.float(), dim=1)
+    labels = labels.long()
 
-testy=np.squeeze(y_test)
-testx2D=torch.tensor(testx2D)
-testx2D=testx2D.float()
-testx3D=torch.tensor(testx3D)
-testx3D=testx3D.float() 
-testx3D1=torch.tensor(testx3D1)
-testx3D1=testx3D1.float() 
-testy=torch.tensor(testy)
-testy=testy.long()
-dataset_val=TensorDataset(testx2D,testx3D,testx3D1,testy)
-output_dir='./models/'
-train_data_size = len(dataset_train)
-valid_data_size = len(dataset_val)
-
-train_loader = torch.utils.data.DataLoader(dataset=dataset_train,
-                                               batch_size=batch_size,
-                                               drop_last=False,
-                                               shuffle=True)
-
-valid_loader = torch.utils.data.DataLoader(dataset=dataset_val,
-                                              batch_size=batch_size,
-                                              drop_last=False,
-                                              shuffle=False)
-num_steps = len(train_loader)*epochs                                             
-cost = nn.CrossEntropyLoss()
-optimizer = optim.Adam(model.parameters(),lr=lr)
-scheduler = CosineAnnealingLR(optimizer,T_max=num_steps)
-
-for epoch in range(epochs):
-        epoch_start = time.time()
-        print("Epoch: {}/{}".format(epoch+1, epochs))
-        model.train()
-        train_loss = 0.0
-        train_acc = 0.0
-        valid_loss = 0.0
-        valid_acc = 0.0
-
-        for i, (inputs1,inputs2,inputs3,labels) in enumerate(train_loader):
-            inputs1 = inputs1.to(device)
-            inputs2 = inputs2.to(device)
-            inputs3 = inputs3.to(device)
-            labels = labels.to(device)
-            
-            #因为这里梯度是累加的，所以每次记得清零
-            optimizer.zero_grad()
-
-            vitloss,out, out1, y2 = model(inputs1,inputs2,inputs3)
-
-            loss = cost(vitloss, torch.argmax(labels, dim=1).long())
-
-            # outputs = model(inputs1,inputs2)
-            # # 假设模型的输入是 img2, imgt 和 imgp
-            # vit_outputs, polar_outputs, temporal_outputs, interaction_outputs = model(inputs1,inputs2,inputs3)
-
-            # # 计算损失
-            # loss = loss_fn(vit_outputs, labels, polar_outputs, temporal_outputs, interaction_outputs)
-            # # print(loss.shape)  # 打印 loss 的形状
-            # print("loss.item()",loss.item())  # 打印损失值
+    return TensorDataset(
+        torch.tensor(testx2d).float(),
+        torch.tensor(testx3d).float(),
+        torch.tensor(testx3d1).float(),
+        labels,
+    )
 
 
+def synthetic_dataset(n_samples=2):
+    g = torch.Generator().manual_seed(123)
+    x2d = torch.randn(n_samples, 30, IMG_SPATIAL, IMG_SPATIAL, generator=g)
+    x3d = x2d.reshape(n_samples, 6, 5, IMG_SPATIAL, IMG_SPATIAL)
+    x3d1 = x3d.permute(0, 2, 1, 3, 4).contiguous()
+    labels = torch.arange(n_samples).remainder(NUM_CLASSES).long()
+    return TensorDataset(x2d, x3d, x3d1, labels)
 
-            loss.backward()
 
-            optimizer.step()
+def interval_subsets():
+    subsets = []
+    for r in range(0, len(INTERVALS) + 1):
+        for combo in itertools.combinations(INTERVALS, r):
+            subsets.append(frozenset(combo))
+    return subsets
 
-            train_loss += loss.item() * inputs1.size(0)
 
-            ret, predictions = torch.max(vitloss.data, 1)
+def shapley_values(values):
+    n = len(INTERVALS)
+    result = {name: None for name in INTERVALS}
+    for name in INTERVALS:
+        phi = None
+        for subset in values:
+            if name in subset:
+                continue
+            with_i = frozenset(set(subset) | {name})
+            weight = math.factorial(len(subset)) * math.factorial(n - len(subset) - 1) / math.factorial(n)
+            delta = values[with_i] - values[subset]
+            term = delta * weight
+            phi = term if phi is None else phi + term
+        result[name] = phi
+    return result
 
-            #correct_counts = torch.sum(predictions == torch.argmax(labels, dim=1))
-            correct_counts = torch.sum(predictions == torch.argmax(labels, dim=1))
-            acc = correct_counts.item() / labels.size(0)
 
-            train_acc += acc * inputs1.size(0)
+def class_names_from_path(path):
+    if not path:
+        return ["class_%d" % i for i in range(NUM_CLASSES)]
+    with open(path, "r", encoding="utf-8") as f:
+        payload = json.load(f)
+    if isinstance(payload, dict):
+        return [str(payload.get(str(i), payload.get(i, "class_%d" % i))) for i in range(NUM_CLASSES)]
+    return [str(payload[i]) if i < len(payload) else "class_%d" % i for i in range(NUM_CLASSES)]
 
-        with torch.no_grad():
-            
-            model.eval()
 
-            all_labels = []
-            all_predictions = []
+def write_csv(path, rows, columns):
+    with open(path, "w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.DictWriter(f, fieldnames=columns)
+        writer.writeheader()
+        for row in rows:
+            writer.writerow(row)
 
-            for j, (inputs1,inputs2,inputs3, labels) in enumerate(valid_loader):
-                #print("Input shapes:", inputs1.shape, inputs2.shape)
-                #print("Labels shape:", labels.shape)
-                inputs1 = inputs1.to(device)
-                inputs2 = inputs2.to(device)
-                inputs3 = inputs3.to(device)
-                labels = labels.to(device)
 
-                # # 假设模型的输入是 img2, imgt 和 imgp
-                # vit_outputs, polar_outputs, temporal_outputs, interaction_outputs = model(inputs1,inputs2,inputs3)
+def run_interval_shap(model, dataset, device, output_dir, batch_size, class_names, smoke=False):
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    loader = DataLoader(dataset, batch_size=batch_size, shuffle=False, num_workers=0)
+    model.eval()
+    rows = []
+    sample_offset = 0
+    subsets = interval_subsets()
 
-                # # 计算损失
-                # loss = loss_fn(vit_outputs, labels, polar_outputs, temporal_outputs, interaction_outputs)
+    with torch.inference_mode():
+        for img2, imgt, imgp, labels in loader:
+            img2 = img2.to(device)
+            imgt = imgt.to(device)
+            imgp = imgp.to(device)
+            labels = labels.to(device).long()
 
-                vitloss,out, out1, y2 = model(inputs1,inputs2,inputs3)
+            full_logits, diagnostics = model(img2, imgt, imgp, return_diagnostics=True)
+            full_probs = F.softmax(full_logits, dim=1)
+            pred_ids = torch.argmax(full_probs, dim=1)
+            confidence_full = torch.max(full_probs, dim=1).values
+            target_prob_full = full_probs.gather(1, labels.view(-1, 1)).squeeze(1)
 
-                loss = cost(vitloss, torch.argmax(labels, dim=1).long())
+            subset_prob_by_sample = {}
+            for subset in subsets:
+                logits = model(img2, imgt, imgp, occluded_intervals=subset)
+                probs = F.softmax(logits, dim=1)
+                target_prob = probs.gather(1, labels.view(-1, 1)).squeeze(1)
+                subset_prob_by_sample[subset] = target_prob
 
-                valid_loss += loss.item() * inputs1.size(0)
+            values = {
+                subset: target_prob_full - prob
+                for subset, prob in subset_prob_by_sample.items()
+            }
+            shaps = shapley_values(values)
 
-                ret, predictions = torch.max(vitloss.data, 1)
-                # correct_counts = predictions.eq(labels.data.view_as(predictions))
-                # correct_counts = torch.sum(predictions == torch.argmax(labels, dim=1))
-                correct_counts = torch.sum(predictions == torch.argmax(labels, dim=1))
+            batch_n = labels.size(0)
+            cgtw_alpha = diagnostics["cgtw_alpha"].cpu().numpy()
+            tim_energy = diagnostics["tim_energy"].cpu().numpy()
+            for i in range(batch_n):
+                label_id = int(labels[i].item())
+                pred_id = int(pred_ids[i].item())
+                row = {
+                    "sample_id": sample_offset + i,
+                    "label_id": label_id,
+                    "label_name": class_names[label_id],
+                    "pred_id": pred_id,
+                    "pred_name": class_names[pred_id],
+                    "correct": int(label_id == pred_id),
+                    "confidence_full": float(confidence_full[i].item()),
+                    "target_prob_full": float(target_prob_full[i].item()),
+                }
+                for j, name in enumerate(INTERVALS):
+                    single = frozenset({name})
+                    row["gap_%s" % name] = float(values[single][i].item())
+                    row["shap_%s" % name] = float(shaps[name][i].item())
+                    row["abs_shap_%s" % name] = abs(row["shap_%s" % name])
+                    row["cgtw_alpha_%s" % name] = float(cgtw_alpha[i, j])
+                    row["tim_energy_%s" % name] = float(tim_energy[i, j])
+                rows.append(row)
+            sample_offset += batch_n
 
-                acc = correct_counts.item() / labels.size(0)
+            if smoke:
+                break
 
-                acc = torch.tensor(acc)
-                valid_acc += acc.item() * inputs1.size(0)
+    per_sample_path = output_dir / "radarsat2_interval_shap_per_sample.csv"
+    summary_path = output_dir / "radarsat2_interval_shap_summary.csv"
+    by_class_path = output_dir / "radarsat2_interval_shap_by_class.csv"
+    write_csv(per_sample_path, rows, PER_SAMPLE_COLUMNS)
+    write_csv(summary_path, rows, PER_SAMPLE_COLUMNS)
 
-                # 将标签和预测结果添加到列表中
-                all_labels.extend(torch.argmax(labels, dim=1).cpu().numpy())
-                all_predictions.extend(predictions.cpu().numpy())
+    class_rows = []
+    for class_id in sorted({row["label_id"] for row in rows}):
+        group = [row for row in rows if row["label_id"] == class_id]
+        mean_abs = {
+            name: float(np.mean([row["abs_shap_%s" % name] for row in group]))
+            for name in INTERVALS
+        }
+        dominant_interval = max(mean_abs, key=mean_abs.get)
+        correct = sum(int(row["correct"]) for row in group)
+        class_rows.append(
+            {
+                "class_id": int(class_id),
+                "class_name": class_names[int(class_id)],
+                "n_samples": int(len(group)),
+                "acc": float(correct / len(group)) if group else 0.0,
+                "mean_abs_shap_T1T2": mean_abs["T1T2"],
+                "mean_abs_shap_T2T3": mean_abs["T2T3"],
+                "mean_abs_shap_T3T4": mean_abs["T3T4"],
+                "mean_cgtw_alpha_T1T2": float(np.mean([row["cgtw_alpha_T1T2"] for row in group])),
+                "mean_cgtw_alpha_T2T3": float(np.mean([row["cgtw_alpha_T2T3"] for row in group])),
+                "mean_cgtw_alpha_T3T4": float(np.mean([row["cgtw_alpha_T3T4"] for row in group])),
+                "dominant_interval": dominant_interval,
+            }
+        )
+    by_class_columns = [
+        "class_id",
+        "class_name",
+        "n_samples",
+        "acc",
+        "mean_abs_shap_T1T2",
+        "mean_abs_shap_T2T3",
+        "mean_abs_shap_T3T4",
+        "mean_cgtw_alpha_T1T2",
+        "mean_cgtw_alpha_T2T3",
+        "mean_cgtw_alpha_T3T4",
+        "dominant_interval",
+    ]
+    write_csv(by_class_path, class_rows, by_class_columns)
 
-        scheduler.step()
-        avg_train_loss = train_loss/train_data_size
-        avg_train_acc = train_acc/train_data_size
+    print("Wrote:")
+    print("  %s" % per_sample_path)
+    print("  %s" % summary_path)
+    print("  %s" % by_class_path)
 
-        avg_valid_loss = valid_loss/valid_data_size
-        avg_valid_acc = valid_acc/valid_data_size
 
-        # 计算Kappa值
-        kappa = cohen_kappa_score(all_labels, all_predictions)
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description="Radarsat interval occlusion Shapley analysis. No training or legacy evaluation outputs are produced."
+    )
+    parser.add_argument("--run-interval-shap", action="store_true", help="Run interval occlusion analysis on validation data.")
+    parser.add_argument("--interval-shap-smoke", action="store_true", help="Run a tiny synthetic smoke check only.")
+    parser.add_argument("--data-path", default="./FQ13_1%/FQ13_1%/ValidationData/TrainData.mat")
+    parser.add_argument("--checkpoint", default="./checkpoint_best.pt")
+    parser.add_argument("--output-dir", default="./result_interval_shap")
+    parser.add_argument("--class-names", default=None, help="Optional JSON list or mapping of class names.")
+    parser.add_argument("--batch-size", type=int, default=64)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--cpu", action="store_true", help="Force CPU.")
+    return parser.parse_args()
 
-        #将每一轮的损失值和准确率记录下来
-        history.append([avg_train_loss, avg_valid_loss, avg_train_acc, avg_valid_acc])
 
-        modelpath = os.path.join(savepath+str(epoch)+'normal.pkl')
-        torch.save(model,modelpath)
+def main():
+    args = parse_args()
+    if not args.run_interval_shap and not args.interval_shap_smoke:
+        print("Nothing ran. Use --run-interval-shap for the real analysis or --interval-shap-smoke for a quick check.")
+        return
 
-        if best_acc < avg_valid_acc:
-            best_acc = avg_valid_acc
-            best_epoch = epoch + 1
-            modelpath = os.path.join(savepath+str(epoch)+'best.pkl')
-            torch.save(model,modelpath)
-        epoch_end = time.time()
-        #打印每一轮的损失值和准确率，效果最佳的验证集准确率
-        print("Epoch: {:03d}, Training: Loss: {:.4f}, Accuracy: {:.4f}%, \n\t\tValidation: Loss: {:.4f}, Accuracy: {:.4f}%, Time: {:.4f}s".format(
-            epoch+1, avg_train_loss, avg_train_acc*100, avg_valid_loss, avg_valid_acc*100, epoch_end-epoch_start
-        ))
-        print(" Kappa: {:.4f}".format(kappa))
-        print("Best Accuracy for validation : {:.4f} at epoch {:03d}".format(best_acc, best_epoch))
-        with open(txtfile, "a") as myfile:
-            myfile.write('epoch:'+str(epoch)+ ' ,  train_acc: '+str(avg_train_acc) + ' , train_loss: ' + str(avg_train_loss) + ' , val_acc: ' + str(avg_valid_acc) + ' , val_loss: ' + str(
-                        avg_valid_loss)+', Best_Epoch: '+str(best_epoch)+' , Best Val_Acc: '+str(best_acc)+"\n")
+    seed_everything(args.seed)
+    device = torch.device("cpu" if args.cpu or not torch.cuda.is_available() else "cuda")
+    model = build_model(device)
+
+    if args.interval_shap_smoke:
+        dataset = synthetic_dataset(n_samples=2)
+        output_dir = Path(args.output_dir) / "smoke"
+        run_interval_shap(model, dataset, device, output_dir, batch_size=2, class_names=class_names_from_path(args.class_names), smoke=True)
+        return
+
+    if not Path(args.data_path).exists():
+        raise FileNotFoundError("Validation data not found: %s" % args.data_path)
+    if not Path(args.checkpoint).exists():
+        raise FileNotFoundError("Checkpoint not found: %s" % args.checkpoint)
+
+    load_checkpoint(args.checkpoint, model, device)
+    dataset = load_radarsat_validation_dataset(args.data_path)
+    run_interval_shap(
+        model,
+        dataset,
+        device,
+        args.output_dir,
+        batch_size=args.batch_size,
+        class_names=class_names_from_path(args.class_names),
+        smoke=False,
+    )
+
+
+if __name__ == "__main__":
+    main()

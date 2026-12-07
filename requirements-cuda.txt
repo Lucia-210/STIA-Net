@@ -1,0 +1,14 @@
+# Python 3.8 + PyTorch 1.12.1 + CUDA 11.3
+# Use in Cursor terminal after creating venv.
+
+--extra-index-url https://download.pytorch.org/whl/cu113
+
+numpy==1.21.6
+torch==1.12.1+cu113
+torchvision==0.13.1+cu113
+torchaudio==0.12.1+cu113
+
+h5py>=3.8.0
+scipy>=1.7.0
+scikit-learn>=1.0.0
+einops>=0.6.0
